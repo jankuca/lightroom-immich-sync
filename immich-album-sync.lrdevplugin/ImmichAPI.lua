@@ -109,33 +109,100 @@ local function createImmichAlbum(albumName)
     return nil
 end
 
-local function getPhotosInImmichAlbum(albumId)
-    local response = LrHttp.get(prefs.immichURL .. "/api/albums/" .. albumId, {{
-        field = "x-api-key",
-        value = prefs.apiKey
-    }})
+-- Helper function to list all assets in an album using the paginated metadata search
+-- Raises an error when a page cannot be loaded so that a partial list is never mistaken for the full album
+local function searchAssetsInAlbum(albumId)
+    local assets = {}
+    local page = 1
 
-    console:debugf("API: Photos in Immich Album: %s", response)
-    local data = json.decode(response)
+    while page do
+        local searchPayload = json.encode({
+            albumIds = {albumId},
+            page = page,
+            size = 1000
+        })
 
-    local photos = {}
-    local albumData = {}
+        local result = retryApiCall({
+            apiCallFn = function()
+                local response = LrHttp.post(prefs.immichURL .. "/api/search/metadata", searchPayload, {{
+                    field = "x-api-key",
+                    value = prefs.apiKey
+                }, {
+                    field = "Content-Type",
+                    value = "application/json"
+                }})
 
-    if response and data then
-        -- Extract album metadata
-        albumData = {
-            id = data.id,
-            startDate = data.startDate,
-            endDate = data.endDate,
-            albumName = data.albumName,
-            albumInfo = data
-        }
+                return {
+                    response = response,
+                    data = response and json.decode(response)
+                }
+            end,
+            validateFn = function(result)
+                return result.data and result.data.assets and result.data.assets.items
+            end,
+            logPrefix = "Search assets in album: " .. albumId
+        })
 
-        -- Extract photos
-        for _, photo in ipairs(data.assets) do
-            local immichPath = photo.originalPath
-            photos[immichPath] = photo.id
+        console:debugf("API: Search Assets in Album: %s -> %s", searchPayload, result.response)
+
+        if not result.data or not result.data.assets or not result.data.assets.items then
+            error(string.format("Failed to load photos in Immich album %s: %s", albumId,
+                tostring(result.response or "no response")), 0)
         end
+
+        for _, asset in ipairs(result.data.assets.items) do
+            table.insert(assets, asset)
+        end
+
+        -- nextPage is a string, or null on the last page
+        page = tonumber(result.data.assets.nextPage)
+    end
+
+    return assets
+end
+
+local function getPhotosInImmichAlbum(albumId)
+    local result = retryApiCall({
+        apiCallFn = function()
+            local response = LrHttp.get(prefs.immichURL .. "/api/albums/" .. albumId, {{
+                field = "x-api-key",
+                value = prefs.apiKey
+            }})
+
+            return {
+                response = response,
+                data = response and json.decode(response)
+            }
+        end,
+        validateFn = function(result)
+            return result.data and result.data.id
+        end,
+        logPrefix = "Get album: " .. albumId
+    })
+
+    console:debugf("API: Photos in Immich Album: %s", result.response)
+
+    local data = result.data
+    if not data or not data.id then
+        error(string.format("Failed to load Immich album %s: %s", albumId, tostring(result.response or "no response")), 0)
+    end
+
+    -- Extract album metadata
+    local albumData = {
+        id = data.id,
+        startDate = data.startDate,
+        endDate = data.endDate,
+        albumName = data.albumName,
+        albumInfo = data
+    }
+
+    -- Immich v3 no longer includes assets in the album response, they need to be searched for separately
+    local assets = data.assets or searchAssetsInAlbum(albumId)
+
+    -- Extract photos
+    local photos = {}
+    for _, photo in ipairs(assets) do
+        photos[photo.originalPath] = photo.id
     end
 
     return photos, albumData
